@@ -1,74 +1,230 @@
 package com.rishabh.piyush.genai.service;
 
-import lombok.RequiredArgsConstructor;
+import com.rishabh.piyush.genai.config.IngestionProperties;
+import com.rishabh.piyush.genai.model.IngestionJobResponse;
+import com.rishabh.piyush.genai.model.IngestionMode;
+import com.rishabh.piyush.genai.model.IngestionStatus;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.reader.tika.TikaDocumentReader;
-import org.springframework.ai.transformer.splitter.TokenTextSplitter;
-import org.springframework.ai.vectorstore.VectorStore;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.DisposableBean;
 import org.springframework.core.io.ByteArrayResource;
-import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
-import java.io.IOException;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
-public class DocumentIngestionService {
+public class DocumentIngestionService implements DisposableBean {
 
-    // Spring AI automatically injects the Qdrant VectorStore implementation
-    // backed by the Ollama Embedding Model based on our properties.
-    private final VectorStore vectorStore;
+    private final IngestionProperties properties;
 
-    @Value("${app.ingestion.chunk.size:500}")
-    private int chunkSize;
+    private final DocumentChunker documentChunker;
 
-    @Value("${app.ingestion.chunk.overlap:50}")
-    private int chunkOverlap;
+    private final EmbeddingBatchClient embeddingBatchClient;
+
+    private final QdrantPointWriter qdrantPointWriter;
+
+    private final QdrantBulkIndexingService bulkIndexingService;
+
+    private final Map<String, IngestionJob> jobs = new ConcurrentHashMap<>();
+
+    private final ThreadPoolExecutor executor;
+
+    private final Semaphore embeddingSemaphore;
+
+    private final Semaphore qdrantWriteSemaphore;
+
+    public DocumentIngestionService(
+            IngestionProperties properties,
+            DocumentChunker documentChunker,
+            EmbeddingBatchClient embeddingBatchClient,
+            QdrantPointWriter qdrantPointWriter,
+            QdrantBulkIndexingService bulkIndexingService) {
+        this.properties = properties;
+        this.documentChunker = documentChunker;
+        this.embeddingBatchClient = embeddingBatchClient;
+        this.qdrantPointWriter = qdrantPointWriter;
+        this.bulkIndexingService = bulkIndexingService;
+        this.embeddingSemaphore = new Semaphore(Math.max(1, properties.getEmbeddingConcurrency()));
+        this.qdrantWriteSemaphore = new Semaphore(Math.max(1, properties.getQdrantWriteConcurrency()));
+        this.executor = new ThreadPoolExecutor(
+                Math.max(1, properties.getWorkerConcurrency()),
+                Math.max(1, properties.getWorkerConcurrency()),
+                0L,
+                TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(Math.max(1, properties.getQueueCapacity())),
+                Thread.ofVirtual().name("ingestion-job-", 0).factory(),
+                new ThreadPoolExecutor.AbortPolicy());
+    }
 
     /**
-     * Parses a PDF, chunks the text contextually, and persists the resulting
-     * vectors to the Qdrant database using local Ollama embeddings.
+     * Accepts a PDF ingestion job and executes it on a bounded virtual-thread worker
+     * pool. Embedding and Qdrant write stages are additionally protected by semaphores
+     * because those external systems are the throughput bottlenecks.
      */
-    @Async
-    public void processAndStorePdf(byte[] fileContent, String originalFilename) {
-        log.info("Initiating RAG ingestion pipeline for: {}", originalFilename);
-            // 1. EXTRACT: Wrap the byte array in a Spring Resource for Apache Tika
-            var resource = new ByteArrayResource(fileContent) {
-                @Override
-                public String getFilename() {
-                    return originalFilename;
-                }
-            };
+    public IngestionJobResponse submitPdf(byte[] fileContent, String originalFilename, IngestionMode mode) {
+        IngestionJob job = IngestionJob.create(originalFilename, mode);
+        this.jobs.put(job.jobId(), job);
+        try {
+            this.executor.execute(() -> processAndStorePdf(job, fileContent));
+            return job.snapshot();
+        }
+        catch (RejectedExecutionException _) {
+            this.jobs.remove(job.jobId());
+            throw new IngestionQueueFullException("Ingestion queue is full. Please retry later.");
+        }
+    }
 
-            var documentReader = new TikaDocumentReader(resource);
-            List<Document> rawDocuments = documentReader.read();
-            log.debug("Extracted {} base document(s) from PDF.", rawDocuments.size());
+    public Optional<IngestionJobResponse> getJob(String jobId) {
+        IngestionJob job = this.jobs.get(jobId);
+        return job == null ? Optional.empty() : Optional.of(job.snapshot());
+    }
 
-            // 2. TRANSFORM: Chunk the text using TokenTextSplitter
-            // Note: Spring AI's TokenTextSplitter manages size limits natively.
-            // We inject the chunk size and ensure chunk consistency.
-            var textSplitter = TokenTextSplitter.builder()
-                    .withChunkSize(chunkSize)
-                    .withMinChunkSizeChars(chunkSize)
-                    .withMinChunkLengthToEmbed(10)
-                    .withMaxNumChunks(10000)
-                    .withKeepSeparator(true)
-                    .build();
+    private void processAndStorePdf(IngestionJob job, byte[] fileContent) {
+        job.started();
+        Instant startedAt = Instant.now();
+        log.info("Starting {} ingestion job {} for '{}'.", job.mode(), job.jobId(), job.fileName());
 
-            // Custom logic is often layered here if you need strict LangChain-style sliding window overlaps,
-            // but apply() natively handles the token constraint boundaries.
-            List<Document> chunkedDocuments = textSplitter.apply(rawDocuments);
-            log.info("Transformed PDF into {} distinct chunks.", chunkedDocuments.size());
+        try (var _ = this.bulkIndexingService.begin(job.mode())) {
+            List<Document> rawDocuments = extract(job, fileContent);
+            List<DocumentChunk> chunks = chunk(job, rawDocuments);
+            embedAndWrite(job, chunks);
+            job.completed();
+            log.info("Completed ingestion job {} for '{}' in {} ms. chunks={}, embedded={}, stored={}",
+                    job.jobId(), job.fileName(), Duration.between(startedAt, Instant.now()).toMillis(),
+                    job.snapshot().totalChunks(), job.snapshot().embeddedChunks(), job.snapshot().storedChunks());
+        }
+        catch (Exception e) {
+            job.failed(e);
+            log.error("Failed ingestion job {} for '{}': {}", job.jobId(), job.fileName(), e.getMessage(), e);
+        }
+    }
 
-            // 3. LOAD: Persist vectors to Qdrant
-            // This abstraction automatically routes the text to Ollama (nomic-embed-text)
-            // to generate the float arrays, and stores them + metadata into Qdrant.
-            vectorStore .add(chunkedDocuments);
+    private List<Document> extract(IngestionJob job, byte[] fileContent) {
+        job.mark(IngestionStatus.EXTRACTING, "Extracting text from PDF.");
+        long startNanos = System.nanoTime();
+        var resource = new ByteArrayResource(fileContent) {
+            @Override
+            public String getFilename() {
+                return job.fileName();
+            }
+        };
+        List<Document> rawDocuments = new TikaDocumentReader(resource).read();
+        long elapsedMillis = elapsedMillis(startNanos);
+        job.addExtractionMillis(elapsedMillis);
+        log.info("Job {} extracted {} base document(s) in {} ms.", job.jobId(), rawDocuments.size(), elapsedMillis);
+        return rawDocuments;
+    }
 
-            log.info("Successfully embedded and synchronized '{}' to Qdrant vector store.", originalFilename);
+    private List<DocumentChunk> chunk(IngestionJob job, List<Document> rawDocuments) {
+        job.mark(IngestionStatus.CHUNKING, "Chunking extracted text.");
+        long startNanos = System.nanoTime();
+        List<DocumentChunk> chunks = this.documentChunker.chunk(rawDocuments, job.jobId(), job.fileName());
+        long elapsedMillis = elapsedMillis(startNanos);
+        job.addChunkingMillis(elapsedMillis);
+        job.setTotalChunks(chunks.size());
+        log.info("Job {} created {} chunk(s) in {} ms.", job.jobId(), chunks.size(), elapsedMillis);
+        return chunks;
+    }
+
+    private void embedAndWrite(IngestionJob job, List<DocumentChunk> chunks) {
+        if (chunks.isEmpty()) {
+            return;
+        }
+
+        int qdrantBatchSize = Math.max(1, this.properties.getQdrantBatchSize());
+        List<EmbeddedChunk> pendingWrites = new ArrayList<>(qdrantBatchSize);
+        for (List<DocumentChunk> batch : partition(chunks, this.properties.getEmbeddingBatchSize())) {
+            List<EmbeddedChunk> embeddedChunks = embedBatch(job, batch);
+            pendingWrites.addAll(embeddedChunks);
+            while (pendingWrites.size() >= qdrantBatchSize) {
+                List<EmbeddedChunk> writeBatch = new ArrayList<>(pendingWrites.subList(0, qdrantBatchSize));
+                pendingWrites.subList(0, qdrantBatchSize).clear();
+                writeBatch(job, writeBatch);
+            }
+        }
+
+        if (!pendingWrites.isEmpty()) {
+            writeBatch(job, pendingWrites);
+        }
+    }
+
+    private List<EmbeddedChunk> embedBatch(IngestionJob job, List<DocumentChunk> batch) {
+        job.mark(IngestionStatus.EMBEDDING, "Embedding chunks " + job.snapshot().embeddedChunks()
+                + "/" + job.snapshot().totalChunks() + ".");
+        long startNanos = System.nanoTime();
+        acquire(this.embeddingSemaphore, "embedding");
+        try {
+            List<EmbeddedChunk> embeddedChunks = this.embeddingBatchClient.embed(batch);
+            long elapsedMillis = elapsedMillis(startNanos);
+            job.addEmbeddingMillis(elapsedMillis);
+            job.addEmbeddedChunks(embeddedChunks.size());
+            log.debug("Job {} embedded {} chunk(s) in {} ms.", job.jobId(), embeddedChunks.size(), elapsedMillis);
+            return embeddedChunks;
+        }
+        finally {
+            this.embeddingSemaphore.release();
+        }
+    }
+
+    private void writeBatch(IngestionJob job, List<EmbeddedChunk> batch) {
+        job.mark(IngestionStatus.WRITING, "Writing vectors " + job.snapshot().storedChunks()
+                + "/" + job.snapshot().totalChunks() + ".");
+        long startNanos = System.nanoTime();
+        acquire(this.qdrantWriteSemaphore, "qdrant-write");
+        try {
+            int stored = this.qdrantPointWriter.write(batch);
+            long elapsedMillis = elapsedMillis(startNanos);
+            job.addQdrantWriteMillis(elapsedMillis);
+            job.addStoredChunks(stored);
+            log.debug("Job {} wrote {} vector(s) to Qdrant in {} ms.", job.jobId(), stored, elapsedMillis);
+        }
+        finally {
+            this.qdrantWriteSemaphore.release();
+        }
+    }
+
+    private void acquire(Semaphore semaphore, String stage) {
+        try {
+            semaphore.acquire();
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for " + stage + " capacity", e);
+        }
+    }
+
+    private List<List<DocumentChunk>> partition(List<DocumentChunk> chunks, int batchSize) {
+        if (chunks.isEmpty()) {
+            return Collections.emptyList();
+        }
+        int safeBatchSize = Math.max(1, batchSize);
+        List<List<DocumentChunk>> partitions = new ArrayList<>();
+        for (int start = 0; start < chunks.size(); start += safeBatchSize) {
+            partitions.add(chunks.subList(start, Math.min(start + safeBatchSize, chunks.size())));
+        }
+        return partitions;
+    }
+
+    private long elapsedMillis(long startNanos) {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+    }
+
+    @Override
+    public void destroy() {
+        this.executor.shutdown();
     }
 }
